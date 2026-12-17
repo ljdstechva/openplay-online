@@ -34,7 +34,9 @@
     'pf-error', 'pf-drop', 'pf-cancel', 'pf-save', 'sheet', 'pay-form', 'pay-name', 'pay-here', 'pay-unpaid',
     'pay-gcash', 'pay-cash', 'pay-ref-field', 'pay-ref', 'pay-amount-field', 'pay-amount', 'pay-error',
     'pay-fee', 'pay-move-field', 'pay-move',
-    'pay-remove', 'pay-cancel', 'pay-save', 'toast'
+    'pay-remove', 'pay-delete', 'pay-cancel', 'pay-save', 'toast',
+    'pp-delete', 'pf-delete', 'del-sheet', 'del-form', 'del-title', 'del-what', 'del-word', 'del-error',
+    'del-cancel', 'del-go'
   ].forEach(function (id) { els[id.replace(/-([a-z])/g, function (m, c) { return c.toUpperCase(); })] = $(id); });
 
   var cfg = load(CONFIG_KEY);         // {url, key}
@@ -48,6 +50,7 @@
   var laptop = null;
   var payCtx = null;
   var editCtx = null;
+  var delCtx = null;
   var pollTimer = null;
   var refreshing = null;
 
@@ -291,6 +294,8 @@
         headers.Prefer = 'return=representation';
         options.body = JSON.stringify(body);
       }
+      // A delete answers with the rows it removed, so none removed shows.
+      if (method === 'DELETE') headers.Prefer = 'return=representation';
       return timedFetch(cfg.url + '/rest/v1/' + path, options);
     }).then(function (resp) {
       if (resp.status === 401 && !retried && session) {
@@ -335,7 +340,7 @@
   function startPolling() {
     if (pollTimer) return;
     pollTimer = setInterval(function () {
-      if (document.visibilityState === 'visible' && !payCtx && !editCtx) reload();
+      if (document.visibilityState === 'visible' && !payCtx && !editCtx && !delCtx) reload();
     }, POLL_MS);
   }
 
@@ -458,6 +463,7 @@
     text(els.barTitle, p.name || 'Open play');
     if (!p.play_date) return;
     els.ppEdit.hidden = isReserve(p);
+    els.ppDelete.hidden = isReserve(p);
     text(els.ppWhen, isReserve(p) ? 'Players who paid and wait for an open play not scheduled yet. When there is one, ' +
       'tap a player and move them to it (their payment goes with them).'
       : (dated(p) ? dayText(p.play_date) : dayText(p.play_date) + (p.start_time ? ', ' + clock(p.start_time) : '')) +
@@ -763,6 +769,7 @@
     els.pfTime.value = play && play.start_time ? String(play.start_time).slice(0, 5) : (last && last.start_time ? String(last.start_time).slice(0, 5) : '17:00');
     els.pfFee.value = String(play ? play.fee : (last ? last.fee : 150));
     els.pfDrop.hidden = !play || play.status === 'ended' || play.status === 'cancelled';
+    els.pfDelete.hidden = !play || isReserve(play);
     text(els.pfError, '');
     els.pfSave.disabled = false;
     paintPfName();
@@ -835,6 +842,102 @@
       toast(play.name + ' is cancelled.');
     }, function (err) { text(els.pfError, err.message); });
   });
+
+  /* ----------------------------------------------------------- delete */
+
+  /* Deleting is for good, so the organizer types DELETE (capital letters)
+     first. run() does the delete and returns a promise. */
+  var DELETE_WORD = 'DELETE';
+
+  function askDelete(title, what, run) {
+    delCtx = { run: run };
+    text(els.delTitle, title);
+    text(els.delWhat, what);
+    text(els.delError, '');
+    els.delWord.value = '';
+    els.delGo.disabled = true;
+    els.delSheet.hidden = false;
+    els.delWord.focus();
+  }
+
+  function closeDelete() {
+    els.delSheet.hidden = true;
+    els.delWord.value = '';
+    delCtx = null;
+  }
+
+  els.delWord.addEventListener('input', function () {
+    els.delGo.disabled = els.delWord.value.trim() !== DELETE_WORD;
+    text(els.delError, '');
+  });
+  els.delCancel.addEventListener('click', closeDelete);
+  els.delSheet.addEventListener('click', function (ev) { if (ev.target === els.delSheet) closeDelete(); });
+
+  els.delForm.addEventListener('submit', function (ev) {
+    ev.preventDefault();
+    var ctx = delCtx;
+    if (!ctx) return;
+    if (els.delWord.value.trim() !== DELETE_WORD) {
+      text(els.delError, 'Type DELETE in capital letters.');
+      return;
+    }
+    els.delGo.disabled = true;
+    ctx.run().then(function () {
+      closeDelete();
+    }, function (err) {
+      els.delGo.disabled = false;
+      if (err && err.signin) {
+        closeDelete();
+        failed(err);
+        return;
+      }
+      text(els.delError, (err && err.message) || 'It was not deleted. Try again.');
+    });
+  });
+
+  function deleteEntry(entry) {
+    var name = entry.name;
+    askDelete('Delete ' + name + '?',
+      'This deletes ' + name + ' from this list for good, with their payment' +
+      (entry.pay !== 'unpaid' ? ' (' + payText(entry, isReserve(current) ? 0 : current.fee) + ')' : '') +
+      '. It cannot be undone.' + (entry.here ? ' They are checked in at the venue.' : '') +
+      ' To keep the record, use "Take off the list" instead.',
+      function () {
+        return api('DELETE', 'dianes_pickleball_entries?id=eq.' + encodeURIComponent(entry.id)).then(function (rows) {
+          if (!rows || !rows.length) throw new Error(name + ' was not deleted: already gone, or this login cannot delete.');
+          entries = entries.filter(function (e) { return e.id !== entry.id; });
+          closePay();
+          paintPlay();
+          toast(name + ' was deleted.');
+        });
+      });
+  }
+
+  function deletePlay(play) {
+    if (!play || isReserve(play)) return;
+    if (play.status === 'started') {
+      toast(play.name + ' is running on the laptop. End it there first, then delete it.', true);
+      return;
+    }
+    var n = current && current.id === play.id ? entries.length : ((counts[play.id] || {}).registered || 0);
+    askDelete('Delete ' + play.name + '?',
+      'This deletes the open play and its whole list (' + plural(n, 'player', 'players') +
+      ', with their payments) for good. It cannot be undone.' +
+      (play.status === 'ended' ? ' The night\'s results go with it.' : ''),
+      function () {
+        return api('DELETE', 'dianes_pickleball_open_plays?id=eq.' + encodeURIComponent(play.id)).then(function (rows) {
+          if (!rows || !rows.length) throw new Error(play.name + ' was not deleted: already gone, or this login cannot delete.');
+          plays = plays.filter(function (p) { return p.id !== play.id; });
+          closePlayForm();
+          toast(play.name + ' was deleted.');
+          goPlays();
+        });
+      });
+  }
+
+  els.payDelete.addEventListener('click', function () { if (payCtx) deleteEntry(payCtx.entry); });
+  els.ppDelete.addEventListener('click', function () { if (current && current.play_date) deletePlay(current); });
+  els.pfDelete.addEventListener('click', function () { if (editCtx && editCtx.play) deletePlay(editCtx.play); });
 
   /* ------------------------------------------------- set up, sign in */
 
@@ -948,6 +1051,11 @@
     if (!cfg) return show('setup');
     if (!session) return show('login');
     route();
+  }
+
+  // Lets Chrome install the page as an app (sw.js keeps a copy of the page).
+  if ('serviceWorker' in navigator && window.isSecureContext) {
+    navigator.serviceWorker.register('sw.js').catch(function () { /* still works as a web page */ });
   }
 
   boot();

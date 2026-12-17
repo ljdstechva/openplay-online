@@ -214,6 +214,16 @@ button:focus-visible {
   color: #ffb3ab;
 }
 
+.btn-danger {
+  border-color: transparent;
+  background: var(--danger);
+  color: #2a0703;
+}
+
+.link-btn.link-danger {
+  color: #ffb3ab;
+}
+
 .link-btn {
   min-height: 44px;
   padding: 0 6px;

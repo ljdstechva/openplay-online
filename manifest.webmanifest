@@ -1,0 +1,17 @@
+{
+  "id": "./",
+  "name": "Open Play · Online check-in",
+  "short_name": "Open Play",
+  "description": "Plan Diane's Pickleball open plays: who is coming and who paid.",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "portrait",
+  "background_color": "#0a2138",
+  "theme_color": "#0a2138",
+  "icons": [
+    { "src": "icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any" },
+    { "src": "icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any" },
+    { "src": "icon-maskable-512.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable" }
+  ]
+}
