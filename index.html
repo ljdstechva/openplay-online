@@ -1,0 +1,146 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="dark">
+<meta name="theme-color" content="#0a2138">
+<meta name="referrer" content="no-referrer">
+<title>Open Play · Online check-in</title>
+<link rel="icon" type="image/svg+xml" href="favicon.svg">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="bar">
+  <button type="button" class="back" id="back" hidden aria-label="Back to the open plays">&larr;</button>
+  <h1 class="bar-title" id="bar-title">Online check-in</h1>
+  <button type="button" class="link-btn" id="refresh" hidden>Refresh</button>
+</header>
+
+<div class="banner" id="banner" role="status" hidden></div>
+
+<main id="main">
+  <!-- First time on this phone: where the organizer's project is -->
+  <section class="view" id="v-setup" hidden>
+    <h2>Set up this phone</h2>
+    <p class="help">Scan the QR code in Open Play on the laptop (<strong>Settings &gt; Online</strong>). Or type the two values from Supabase (<strong>Project Settings &gt; API</strong>):</p>
+    <form id="setup-form" class="form" novalidate>
+      <label class="field"><span>Project address</span>
+        <input type="url" id="setup-url" placeholder="https://abcdefgh.supabase.co" autocomplete="off" spellcheck="false"></label>
+      <label class="field"><span>Publishable key</span>
+        <input type="text" id="setup-key" placeholder="sb_publishable_..." autocomplete="off" spellcheck="false"></label>
+      <p class="error" id="setup-error" role="alert"></p>
+      <button type="submit" class="btn btn-primary">Continue</button>
+    </form>
+  </section>
+
+  <!-- Sign in -->
+  <section class="view" id="v-login" hidden>
+    <h2>Sign in</h2>
+    <p class="help">With the organizer email and password (the same as on the laptop).</p>
+    <form id="login-form" class="form" novalidate>
+      <label class="field"><span>Email</span>
+        <input type="email" id="login-email" autocomplete="username" spellcheck="false"></label>
+      <label class="field"><span>Password</span>
+        <input type="password" id="login-password" autocomplete="current-password"></label>
+      <p class="error" id="login-error" role="alert"></p>
+      <button type="submit" class="btn btn-primary" id="login-save">Sign in</button>
+    </form>
+    <button type="button" class="link-btn" id="setup-again">Use another project</button>
+  </section>
+
+  <!-- The open plays -->
+  <section class="view" id="v-plays" hidden>
+    <button type="button" class="btn btn-primary btn-wide" id="new-play">+ New open play</button>
+    <h2 class="sec">Coming up</h2>
+    <div id="plays-next" class="cards"></div>
+    <p class="note" id="plays-next-empty" hidden>No open plays coming up. Make one with <strong>New open play</strong>.</p>
+    <h2 class="sec" id="plays-past-title" hidden>Earlier</h2>
+    <div id="plays-past" class="cards"></div>
+  </section>
+
+  <!-- One open play: its list and payments -->
+  <section class="view" id="v-play" hidden>
+    <div class="play-head card">
+      <div class="play-when" id="pp-when"></div>
+      <div class="play-status" id="pp-status"></div>
+      <div class="totals" id="pp-totals"></div>
+      <div class="winners" id="pp-winners" hidden></div>
+      <div class="play-actions">
+        <button type="button" class="link-btn" id="pp-edit">Edit</button>
+        <button type="button" class="link-btn" id="pp-csv">Download list (CSV)</button>
+      </div>
+    </div>
+    <form id="add-form" class="add" novalidate>
+      <input type="text" id="add-name" list="roster" maxlength="40" placeholder="Add a player" autocomplete="off" aria-label="Player name">
+      <datalist id="roster"></datalist>
+      <button type="submit" class="btn btn-primary" id="add-save">Add</button>
+    </form>
+    <p class="error" id="add-error" role="alert"></p>
+    <div class="chips" role="tablist" aria-label="Show">
+      <button type="button" class="chip" data-filter="all" aria-selected="true">All</button>
+      <button type="button" class="chip" data-filter="unpaid" aria-selected="false">Not paid</button>
+      <button type="button" class="chip" data-filter="paid" aria-selected="false">Paid</button>
+      <button type="button" class="chip" data-filter="here" aria-selected="false">Here</button>
+    </div>
+    <ul class="entries" id="entries"></ul>
+    <p class="note" id="entries-empty" hidden></p>
+  </section>
+</main>
+
+<footer class="foot" id="foot" hidden>
+  <span id="foot-laptop"></span>
+  <span id="foot-user"></span>
+  <button type="button" class="link-btn" id="sign-out">Sign out</button>
+</footer>
+
+<!-- New open play, or edit one -->
+<div class="sheet-back" id="play-sheet" hidden>
+  <form class="sheet" id="play-form" novalidate role="dialog" aria-modal="true" aria-labelledby="play-form-title">
+    <h2 id="play-form-title">New open play</h2>
+    <label class="field"><span>Name</span>
+      <input type="text" id="pf-name" maxlength="60" autocomplete="off"></label>
+    <div class="row2">
+      <label class="field"><span>Date</span><input type="date" id="pf-date"></label>
+      <label class="field"><span>Start</span><input type="time" id="pf-time"></label>
+    </div>
+    <label class="field"><span>Fee per player (&#8369;)</span>
+      <input type="text" id="pf-fee" inputmode="numeric" pattern="[0-9]*" maxlength="6" autocomplete="off"></label>
+    <p class="error" id="pf-error" role="alert"></p>
+    <div class="actions">
+      <button type="button" class="btn btn-danger-text" id="pf-drop" hidden>Cancel this open play</button>
+      <span class="grow"></span>
+      <button type="button" class="btn" id="pf-cancel">Close</button>
+      <button type="submit" class="btn btn-primary" id="pf-save">Save</button>
+    </div>
+  </form>
+</div>
+
+<!-- A player's payment -->
+<div class="sheet-back" id="sheet" hidden>
+  <form class="sheet" id="pay-form" novalidate role="dialog" aria-modal="true" aria-labelledby="pay-name">
+    <h2 id="pay-name"></h2>
+    <p class="help" id="pay-here"></p>
+    <div class="seg" role="radiogroup" aria-label="Payment">
+      <button type="button" id="pay-unpaid" role="radio" aria-checked="true">Not paid</button>
+      <button type="button" id="pay-gcash" role="radio" aria-checked="false">GCash</button>
+      <button type="button" id="pay-cash" role="radio" aria-checked="false">Cash</button>
+    </div>
+    <label class="field" id="pay-ref-field" hidden><span>Last 4 digits of the GCash reference no.</span>
+      <input type="text" id="pay-ref" inputmode="numeric" pattern="[0-9]*" maxlength="4" autocomplete="off"></label>
+    <label class="field" id="pay-amount-field" hidden><span>Amount (&#8369;)</span>
+      <input type="text" id="pay-amount" inputmode="numeric" pattern="[0-9]*" maxlength="6" autocomplete="off"></label>
+    <p class="error" id="pay-error" role="alert"></p>
+    <div class="actions">
+      <button type="button" class="btn btn-danger-text" id="pay-remove">Take off the list</button>
+      <span class="grow"></span>
+      <button type="button" class="btn" id="pay-cancel">Cancel</button>
+      <button type="submit" class="btn btn-primary" id="pay-save">Save</button>
+    </div>
+  </form>
+</div>
+
+<div class="toast" id="toast" role="status" hidden></div>
+<script src="app.js"></script>
+</body>
+</html>

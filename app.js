@@ -1,0 +1,805 @@
+/* Open Play — online check-in, the organizer's phone page.
+
+   Talks to the organizer's Supabase project directly (REST and Auth, plain
+   fetch, no library), so it works anywhere with internet, laptop on or
+   off. The laptop syncs the same tables (openplay/online.py): it starts
+   and ends the night, marks players here and takes payments too.
+
+   Set up: the QR code in Open Play (Settings > Online) opens this page as
+   ...#u=<project address>&k=<publishable key>; both are kept on this phone.
+   The organizer then signs in (email and password); the session (not the
+   password) is kept and renewed. Row-level security (online/supabase/)
+   lets only organizers see or change anything.
+
+   ES2017 at most (cheap phones); names only through textContent. */
+(function () {
+  'use strict';
+
+  var CONFIG_KEY = 'openplay.online.config';
+  var SESSION_KEY = 'openplay.online.session';
+  var POLL_MS = 20000;
+  var REQUEST_MS = 15000;
+
+  function $(id) {
+    return document.getElementById(id);
+  }
+
+  var els = {};
+  ['back', 'bar-title', 'refresh', 'banner', 'v-setup', 'setup-form', 'setup-url', 'setup-key', 'setup-error',
+    'v-login', 'login-form', 'login-email', 'login-password', 'login-error', 'login-save', 'setup-again',
+    'v-plays', 'new-play', 'plays-next', 'plays-next-empty', 'plays-past-title', 'plays-past',
+    'v-play', 'pp-when', 'pp-status', 'pp-totals', 'pp-winners', 'pp-edit', 'pp-csv', 'add-form', 'add-name',
+    'roster', 'add-save', 'add-error', 'entries', 'entries-empty', 'foot', 'foot-laptop', 'foot-user',
+    'sign-out', 'play-sheet', 'play-form', 'play-form-title', 'pf-name', 'pf-date', 'pf-time', 'pf-fee',
+    'pf-error', 'pf-drop', 'pf-cancel', 'pf-save', 'sheet', 'pay-form', 'pay-name', 'pay-here', 'pay-unpaid',
+    'pay-gcash', 'pay-cash', 'pay-ref-field', 'pay-ref', 'pay-amount-field', 'pay-amount', 'pay-error',
+    'pay-remove', 'pay-cancel', 'pay-save', 'toast'
+  ].forEach(function (id) { els[id.replace(/-([a-z])/g, function (m, c) { return c.toUpperCase(); })] = $(id); });
+
+  var cfg = load(CONFIG_KEY);         // {url, key}
+  var session = load(SESSION_KEY);    // {access_token, refresh_token, expires_at, email}
+  var view = '';
+  var plays = [];
+  var counts = {};                    // play id -> totals
+  var current = null;                 // the open play shown
+  var entries = [];
+  var filter = 'all';
+  var laptop = null;
+  var payCtx = null;
+  var editCtx = null;
+  var pollTimer = null;
+  var refreshing = null;
+
+  /* ---------------------------------------------------------- helpers */
+
+  function load(key) {
+    try {
+      return JSON.parse(window.localStorage.getItem(key) || 'null');
+    } catch (e) {
+      return null;
+    }
+  }
+
+  function save(key, value) {
+    try {
+      if (value) window.localStorage.setItem(key, JSON.stringify(value));
+      else window.localStorage.removeItem(key);
+    } catch (e) { /* private mode: kept for this visit only */ }
+  }
+
+  function text(el, value) {
+    el.textContent = value === undefined || value === null ? '' : String(value);
+  }
+
+  function h(tag, cls, content) {
+    var el = document.createElement(tag);
+    if (cls) el.className = cls;
+    if (content !== undefined && content !== null) {
+      if (Array.isArray(content)) content.forEach(function (c) { if (c) el.appendChild(c); });
+      else el.textContent = String(content);
+    }
+    return el;
+  }
+
+  function clear(el) {
+    while (el.firstChild) el.removeChild(el.firstChild);
+  }
+
+  function peso(n) {
+    return '₱' + String(Math.round(n || 0)).replace(/\B(?=(\d{3})+(?!\d))/g, ',');
+  }
+
+  function plural(n, one, many) {
+    return n + ' ' + (n === 1 ? one : many);
+  }
+
+  function today(offsetDays) {
+    var d = new Date(Date.now() + (offsetDays || 0) * 86400000);
+    return d.getFullYear() + '-' + ('0' + (d.getMonth() + 1)).slice(-2) + '-' + ('0' + d.getDate()).slice(-2);
+  }
+
+  function clock(t) {
+    if (!t) return '';
+    var parts = String(t).split(':');
+    var hr = Number(parts[0]);
+    return (hr % 12 || 12) + ':' + parts[1] + (hr < 12 ? ' AM' : ' PM');
+  }
+
+  function dayText(date) {
+    if (date === today(0)) return 'Today';
+    if (date === today(1)) return 'Tomorrow';
+    if (date === today(-1)) return 'Yesterday';
+    return new Date(date + 'T00:00:00').toLocaleDateString(undefined, { weekday: 'short', day: 'numeric', month: 'short' });
+  }
+
+  function timeOf(iso) {
+    return iso ? new Date(iso).toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' }) : '';
+  }
+
+  function ago(iso) {
+    if (!iso) return 'never';
+    var s = Math.max(0, Math.round((Date.now() - new Date(iso).getTime()) / 1000));
+    if (s < 90) return 'just now';
+    if (s < 3600) return Math.round(s / 60) + ' min ago';
+    if (s < 86400) return Math.round(s / 3600) + ' h ago';
+    return Math.round(s / 86400) + ' days ago';
+  }
+
+  function payText(e) {
+    if (e.pay === 'gcash') return 'GCash ·' + (e.gcash_ref || '');
+    if (e.pay === 'cash') return 'Cash';
+    return 'Not paid';
+  }
+
+  function totals(list) {
+    var t = { registered: 0, paid: 0, unpaid: 0, here: 0, gcash: 0, cash: 0 };
+    list.forEach(function (e) {
+      if (e.removed) return;
+      t.registered += 1;
+      if (e.here) t.here += 1;
+      if (e.pay === 'gcash' || e.pay === 'cash') {
+        t.paid += 1;
+        t[e.pay] += e.amount || 0;
+      } else {
+        t.unpaid += 1;
+      }
+    });
+    return t;
+  }
+
+  var toastTimer = null;
+
+  function toast(message, bad) {
+    text(els.toast, message);
+    els.toast.className = 'toast' + (bad ? ' bad' : '');
+    els.toast.hidden = false;
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(function () { els.toast.hidden = true; }, bad ? 6000 : 3000);
+  }
+
+  function banner(message) {
+    els.banner.hidden = !message;
+    text(els.banner, message || '');
+  }
+
+  /* -------------------------------------------------------------- api */
+
+  function projectUrl(value) {
+    var t = String(value || '').trim().replace(/\/+$/, '');
+    var m = /^(https:\/\/[a-z0-9.-]+(?::\d+)?)$/i.exec(t) ||
+      /^(http:\/\/(?:127\.0\.0\.1|localhost)(?::\d+)?)$/i.exec(t);   // tests on this machine only
+    return m ? m[1] : null;
+  }
+
+  function timedFetch(url, options) {
+    var controller = typeof AbortController === 'function' ? new AbortController() : null;
+    if (controller) options.signal = controller.signal;
+    var timer = setTimeout(function () { if (controller) controller.abort(); }, REQUEST_MS);
+    return fetch(url, options).then(function (resp) {
+      clearTimeout(timer);
+      return resp;
+    }, function () {
+      clearTimeout(timer);
+      var err = new Error('No internet, or the online service did not answer. Try again.');
+      err.offline = true;
+      throw err;
+    });
+  }
+
+  function readReply(resp) {
+    return resp.text().then(function (body) {
+      var data = null;
+      try {
+        data = body ? JSON.parse(body) : null;
+      } catch (e) { /* not JSON */ }
+      if (resp.ok) return data;
+      var err = new Error((data && (data.msg || data.message || data.error_description || data.error)) ||
+        'The online service answered ' + resp.status + '.');
+      err.status = resp.status;
+      err.code = data && (data.code || data.error_code);
+      throw err;
+    });
+  }
+
+  function auth(grant, body) {
+    return timedFetch(cfg.url + '/auth/v1/token?grant_type=' + grant, {
+      method: 'POST', cache: 'no-store',
+      headers: { apikey: cfg.key, 'Content-Type': 'application/json' },
+      body: JSON.stringify(body)
+    }).then(readReply).then(function (data) {
+      if (!data || !data.access_token) throw new Error('The sign-in did not work.');
+      session = {
+        access_token: data.access_token, refresh_token: data.refresh_token,
+        expires_at: Date.now() + (Number(data.expires_in) || 3600) * 1000,
+        email: (data.user && data.user.email) || (session && session.email) || body.email || ''
+      };
+      save(SESSION_KEY, session);
+      return session.access_token;
+    });
+  }
+
+  function token() {
+    if (!session) return Promise.reject(signedOut());
+    if (Date.now() < session.expires_at - 60000) return Promise.resolve(session.access_token);
+    if (!refreshing) {
+      refreshing = auth('refresh_token', { refresh_token: session.refresh_token }).then(function (t) {
+        refreshing = null;
+        return t;
+      }, function (err) {
+        refreshing = null;
+        if (err.offline) throw err;
+        session = null;
+        save(SESSION_KEY, null);
+        throw signedOut();
+      });
+    }
+    return refreshing;
+  }
+
+  function signedOut() {
+    var err = new Error('Please sign in again.');
+    err.signin = true;
+    return err;
+  }
+
+  function api(method, path, body, retried) {
+    return token().then(function (t) {
+      var headers = { apikey: cfg.key, Authorization: 'Bearer ' + t, Accept: 'application/json' };
+      var options = { method: method, headers: headers, cache: 'no-store' };
+      if (body !== undefined) {
+        headers['Content-Type'] = 'application/json';
+        headers.Prefer = 'return=representation';
+        options.body = JSON.stringify(body);
+      }
+      return timedFetch(cfg.url + '/rest/v1/' + path, options);
+    }).then(function (resp) {
+      if (resp.status === 401 && !retried && session) {
+        session.expires_at = 0;   // expired early: renew once
+        return api(method, path, body, true);
+      }
+      return readReply(resp);
+    });
+  }
+
+  function failed(err) {
+    if (err && err.signin) {
+      show('login');
+      text(els.loginError, err.message);
+      return;
+    }
+    if (err && (err.status === 403 || err.code === '42501')) {
+      toast('This login is not an organizer yet (see the setup steps, step 4).', true);
+      return;
+    }
+    if (err && err.code === 'PGRST205') {
+      toast('The online tables are missing (see the setup steps, step 3).', true);
+      return;
+    }
+    toast((err && err.message) || 'Something went wrong.', true);
+  }
+
+  /* ------------------------------------------------------------ views */
+
+  function show(name) {
+    view = name;
+    ['setup', 'login', 'plays', 'play'].forEach(function (v) { els['v' + v.charAt(0).toUpperCase() + v.slice(1)].hidden = v !== name; });
+    els.back.hidden = name !== 'play';
+    els.refresh.hidden = name !== 'plays' && name !== 'play';
+    els.foot.hidden = name !== 'plays' && name !== 'play';
+    if (name !== 'play') text(els.barTitle, 'Online check-in');
+    if (name === 'plays' || name === 'play') startPolling();
+    else stopPolling();
+    window.scrollTo(0, 0);
+  }
+
+  function startPolling() {
+    if (pollTimer) return;
+    pollTimer = setInterval(function () {
+      if (document.visibilityState === 'visible' && !payCtx && !editCtx) reload();
+    }, POLL_MS);
+  }
+
+  function stopPolling() {
+    clearInterval(pollTimer);
+    pollTimer = null;
+  }
+
+  function reload() {
+    if (view === 'play' && current) return openPlay(current.id, true);
+    if (view === 'plays') return loadPlays();
+    return Promise.resolve();
+  }
+
+  function paintFoot() {
+    text(els.footUser, session && session.email ? session.email : '');
+    text(els.footLaptop, laptop && laptop.seen_at
+      ? 'Laptop synced ' + ago(laptop.seen_at) + (laptop.night ? ' · night running' : '')
+      : 'Laptop not synced yet');
+  }
+
+  function loadLaptop() {
+    return api('GET', 'laptop?select=seen_at,night,version&id=eq.1').then(function (rows) {
+      laptop = rows && rows[0] ? rows[0] : null;
+      paintFoot();
+    }, function () { /* the footer is a nicety */ });
+  }
+
+  /* -------------------------------------------------------- the plays */
+
+  function loadPlays() {
+    banner('');
+    return api('GET', 'open_plays?select=*&play_date=gte.' + today(-30) +
+      '&order=play_date.asc,start_time.asc').then(function (rows) {
+      plays = rows || [];
+      if (!plays.length) return [];
+      var ids = plays.map(function (p) { return p.id; }).join(',');
+      return api('GET', 'entries?select=open_play_id,pay,amount,here,removed&removed=eq.false&open_play_id=in.(' + ids + ')');
+    }).then(function (rows) {
+      counts = {};
+      plays.forEach(function (p) {
+        counts[p.id] = totals((rows || []).filter(function (e) { return e.open_play_id === p.id; }));
+      });
+      paintPlays();
+      loadLaptop();
+    }).catch(failed);
+  }
+
+  function statusText(p) {
+    if (p.status === 'started') return 'Started on the laptop' + (p.started_at ? ' at ' + timeOf(p.started_at) : '');
+    if (p.status === 'ended') return 'Ended' + (p.ended_at ? ' at ' + timeOf(p.ended_at) : '');
+    if (p.status === 'cancelled') return 'Cancelled';
+    return '';
+  }
+
+  function playCard(p) {
+    var t = counts[p.id] || totals([]);
+    var card = h('button', 'card play-card st-' + p.status);
+    card.type = 'button';
+    card.appendChild(h('div', 'pc-name', p.name));
+    card.appendChild(h('div', 'pc-when', dayText(p.play_date) + (p.start_time ? ', ' + clock(p.start_time) : '') +
+      ' · ' + peso(p.fee) + ' fee'));
+    var line = h('div', 'pc-line', [
+      h('span', null, plural(t.registered, 'player', 'players')),
+      h('span', 'ok', t.paid + ' paid · ' + peso(t.gcash + t.cash)),
+      t.unpaid ? h('span', 'warn', t.unpaid + ' not paid') : null
+    ]);
+    card.appendChild(line);
+    var st = statusText(p);
+    if (st) card.appendChild(h('div', 'pc-status', st));
+    card.addEventListener('click', function () { openPlay(p.id); });
+    return card;
+  }
+
+  function paintPlays() {
+    var next = plays.filter(function (p) { return p.play_date >= today(0) || p.status === 'started'; });
+    var past = plays.filter(function (p) { return next.indexOf(p) < 0; }).reverse();
+    clear(els.playsNext);
+    clear(els.playsPast);
+    next.forEach(function (p) { els.playsNext.appendChild(playCard(p)); });
+    past.forEach(function (p) { els.playsPast.appendChild(playCard(p)); });
+    els.playsNextEmpty.hidden = next.length > 0;
+    els.playsPastTitle.hidden = !past.length;
+  }
+
+  /* --------------------------------------------------- one open play */
+
+  function openPlay(id, quiet) {
+    if (!quiet) {
+      current = plays.filter(function (p) { return p.id === id; })[0] || { id: id, name: '' };
+      entries = [];
+      show('play');
+      paintPlay();
+      setHash('#/play/' + id);
+    }
+    return Promise.all([
+      api('GET', 'open_plays?select=*&id=eq.' + encodeURIComponent(id)),
+      api('GET', 'entries?select=*&removed=eq.false&open_play_id=eq.' + encodeURIComponent(id) + '&order=name.asc')
+    ]).then(function (got) {
+      if (!got[0] || !got[0][0]) {
+        toast('That open play is gone.', true);
+        goPlays();
+        return;
+      }
+      if (view !== 'play' || !current || current.id !== id) return;
+      current = got[0][0];
+      entries = got[1] || [];
+      paintPlay();
+      loadLaptop();
+    }).catch(failed);
+  }
+
+  function paintPlay() {
+    var p = current;
+    text(els.barTitle, p.name || 'Open play');
+    if (!p.play_date) return;
+    text(els.ppWhen, dayText(p.play_date) + (p.start_time ? ', ' + clock(p.start_time) : '') + ' · ' + peso(p.fee) + ' per player');
+    text(els.ppStatus, statusText(p));
+    var t = totals(entries);
+    clear(els.ppTotals);
+    els.ppTotals.appendChild(h('div', 'tot', [h('b', null, String(t.registered)), h('span', null, 'on the list')]));
+    els.ppTotals.appendChild(h('div', 'tot ok', [h('b', null, String(t.paid)), h('span', null, 'paid')]));
+    els.ppTotals.appendChild(h('div', 'tot warn', [h('b', null, String(t.unpaid)), h('span', null, 'not paid')]));
+    els.ppTotals.appendChild(h('div', 'tot', [h('b', null, String(t.here)), h('span', null, 'here')]));
+    els.ppTotals.appendChild(h('div', 'tot-money', 'Collected ' + peso(t.gcash + t.cash) +
+      ' · GCash ' + peso(t.gcash) + ' · Cash ' + peso(t.cash)));
+    var winners = Array.isArray(p.winners) ? p.winners : [];
+    els.ppWinners.hidden = !winners.length;
+    clear(els.ppWinners);
+    var places = { 1: '1st', 2: '2nd', 3: '3rd' };
+    winners.forEach(function (w) {
+      els.ppWinners.appendChild(h('div', 'win', [
+        h('b', null, (w.names && w.names.length > 1 ? 'Tied ' : '') + (places[w.place] || w.place)),
+        h('span', null, (w.names || []).join(' & ') + ' · ' + plural(w.wins || 0, 'win', 'wins'))
+      ]));
+    });
+    paintEntries();
+  }
+
+  function paintEntries() {
+    var shown = entries.filter(function (e) {
+      if (filter === 'unpaid') return e.pay === 'unpaid';
+      if (filter === 'paid') return e.pay !== 'unpaid';
+      if (filter === 'here') return e.here;
+      return true;
+    });
+    clear(els.entries);
+    shown.forEach(function (e) {
+      var li = h('li');
+      var btn = h('button', 'entry');
+      btn.type = 'button';
+      btn.appendChild(h('span', 'e-name', e.name));
+      if (e.here) btn.appendChild(h('span', 'e-here', 'Here'));
+      btn.appendChild(h('span', 'e-pay pay-' + e.pay, payText(e)));
+      btn.addEventListener('click', function () { openPay(e); });
+      li.appendChild(btn);
+      els.entries.appendChild(li);
+    });
+    var note = '';
+    if (!shown.length) {
+      note = !entries.length ? 'Nobody on the list yet. Add players above.'
+        : { unpaid: 'Everyone has paid.', paid: 'Nobody has paid yet.', here: 'Nobody is checked in at the venue yet.' }[filter] || '';
+    }
+    text(els.entriesEmpty, note);
+    els.entriesEmpty.hidden = !note;
+  }
+
+  Array.prototype.forEach.call(document.querySelectorAll('.chip'), function (chip) {
+    chip.addEventListener('click', function () {
+      filter = chip.getAttribute('data-filter');
+      Array.prototype.forEach.call(document.querySelectorAll('.chip'), function (c) {
+        c.setAttribute('aria-selected', c === chip ? 'true' : 'false');
+      });
+      paintEntries();
+    });
+  });
+
+  els.addForm.addEventListener('submit', function (ev) {
+    ev.preventDefault();
+    var name = els.addName.value.replace(/\s+/g, ' ').trim();
+    text(els.addError, '');
+    if (!name) return;
+    var key = name.toLowerCase();
+    if (entries.some(function (e) { return e.name.toLowerCase() === key; })) {
+      text(els.addError, name + ' is already on the list.');
+      return;
+    }
+    els.addSave.disabled = true;
+    api('POST', 'entries', { open_play_id: current.id, name: name, added_by: 'phone', updated_by: 'phone' }).then(function (rows) {
+      els.addSave.disabled = false;
+      els.addName.value = '';
+      if (rows && rows[0]) {
+        entries.push(rows[0]);
+        entries.sort(function (a, b) { return a.name.toLowerCase() < b.name.toLowerCase() ? -1 : 1; });
+        paintPlay();
+        openPay(rows[0]);   // straight on to how they paid
+      }
+    }, function (err) {
+      els.addSave.disabled = false;
+      if (err && err.code === '23505') text(els.addError, name + ' is already on the list.');
+      else failed(err);
+    });
+  });
+
+  function csvCell(value) {
+    var s = value === null || value === undefined ? '' : String(value);
+    if (/^[=+\-@]/.test(s)) s = "'" + s;
+    return /[",\n]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s;
+  }
+
+  els.ppCsv.addEventListener('click', function () {
+    var rows = [['Name', 'Paid', 'GCash ref (last 4)', 'Amount', 'Paid at', 'Here']];
+    entries.forEach(function (e) {
+      rows.push([e.name, e.pay === 'unpaid' ? 'Not paid' : e.pay === 'gcash' ? 'GCash' : 'Cash', e.gcash_ref || '',
+        e.pay === 'unpaid' ? '' : e.amount, e.paid_at ? new Date(e.paid_at).toLocaleString() : '', e.here ? 'Yes' : '']);
+    });
+    var csv = '\ufeff' + rows.map(function (r) { return r.map(csvCell).join(','); }).join('\r\n');
+    var link = document.createElement('a');
+    link.href = URL.createObjectURL(new Blob([csv], { type: 'text/csv' }));
+    link.download = (current.name || 'open-play').replace(/[^A-Za-z0-9 -]+/g, '').trim() + ' ' + current.play_date + '.csv';
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+  });
+
+  /* ---------------------------------------------------------- payment */
+
+  function setPay(pay) {
+    payCtx.pay = pay;
+    [['unpaid', els.payUnpaid], ['gcash', els.payGcash], ['cash', els.payCash]].forEach(function (pair) {
+      pair[1].setAttribute('aria-checked', pair[0] === pay ? 'true' : 'false');
+    });
+    els.payRefField.hidden = pay !== 'gcash';
+    els.payAmountField.hidden = pay === 'unpaid';
+    text(els.payError, '');
+  }
+
+  function openPay(e) {
+    payCtx = { entry: e, pay: e.pay || 'unpaid' };
+    text(els.payName, e.name);
+    text(els.payHere, e.here ? 'Checked in at the venue' + (e.here_at ? ' at ' + timeOf(e.here_at) : '') + '.'
+      : 'Not checked in at the venue yet.');
+    els.payRef.value = e.gcash_ref || '';
+    els.payAmount.value = String(e.amount !== null && e.amount !== undefined ? e.amount : current.fee || 0);
+    setPay(payCtx.pay);
+    els.sheet.hidden = false;
+    els.paySave.disabled = false;
+    els.paySave.focus();
+  }
+
+  function closePay() {
+    els.sheet.hidden = true;
+    payCtx = null;
+  }
+
+  els.payUnpaid.addEventListener('click', function () { setPay('unpaid'); });
+  els.payGcash.addEventListener('click', function () {
+    setPay('gcash');
+    els.payRef.focus();
+  });
+  els.payCash.addEventListener('click', function () { setPay('cash'); });
+  els.payCancel.addEventListener('click', closePay);
+  els.sheet.addEventListener('click', function (ev) { if (ev.target === els.sheet) closePay(); });
+
+  function patchEntry(entry, change) {
+    change.updated_by = 'phone';
+    return api('PATCH', 'entries?id=eq.' + encodeURIComponent(entry.id), change).then(function (rows) {
+      var row = rows && rows[0];
+      if (!row) throw new Error('That player is no longer on the list.');
+      entries = entries.map(function (e) { return e.id === row.id ? row : e; }).filter(function (e) { return !e.removed; });
+      paintPlay();
+      return row;
+    });
+  }
+
+  els.payForm.addEventListener('submit', function (ev) {
+    ev.preventDefault();
+    var ctx = payCtx;
+    if (!ctx) return;
+    var change;
+    if (ctx.pay === 'unpaid') {
+      change = { pay: 'unpaid', gcash_ref: null, amount: null, paid_at: null };
+    } else {
+      var amount = els.payAmount.value.trim();
+      if (!/^[0-9]{1,6}$/.test(amount)) {
+        text(els.payError, 'The amount is a number of pesos.');
+        return;
+      }
+      change = { pay: ctx.pay, gcash_ref: null, amount: Number(amount), paid_at: new Date().toISOString() };
+      if (ctx.pay === 'gcash') {
+        var ref = els.payRef.value.trim();
+        if (!/^[0-9]{4}$/.test(ref)) {
+          text(els.payError, 'Type the last 4 digits of the GCash reference number.');
+          els.payRef.focus();
+          return;
+        }
+        change.gcash_ref = ref;
+      }
+    }
+    els.paySave.disabled = true;
+    patchEntry(ctx.entry, change).then(function () {
+      closePay();
+      toast(ctx.entry.name + (ctx.pay === 'unpaid' ? ': not paid.' : ': paid.'));
+    }, function (err) {
+      els.paySave.disabled = false;
+      text(els.payError, err.message);
+    });
+  });
+
+  els.payRemove.addEventListener('click', function () {
+    var ctx = payCtx;
+    if (!ctx) return;
+    if (!window.confirm('Take ' + ctx.entry.name + ' off the list?')) return;
+    patchEntry(ctx.entry, { removed: true }).then(function () {
+      closePay();
+      toast(ctx.entry.name + ' was taken off the list.');
+    }, function (err) {
+      text(els.payError, err.message);
+    });
+  });
+
+  /* ------------------------------------------- new or edit open play */
+
+  function openPlayForm(play) {
+    editCtx = { play: play };
+    text(els.playFormTitle, play ? 'Edit open play' : 'New open play');
+    var last = plays.length ? plays[plays.length - 1] : null;
+    els.pfName.value = play ? play.name : 'Open Play';
+    els.pfDate.value = play ? play.play_date : today(0);
+    els.pfTime.value = play && play.start_time ? String(play.start_time).slice(0, 5) : (last && last.start_time ? String(last.start_time).slice(0, 5) : '18:00');
+    els.pfFee.value = String(play ? play.fee : (last ? last.fee : 150));
+    els.pfDrop.hidden = !play || play.status === 'ended' || play.status === 'cancelled';
+    text(els.pfError, '');
+    els.pfSave.disabled = false;
+    els.playSheet.hidden = false;
+    els.pfName.focus();
+  }
+
+  function closePlayForm() {
+    els.playSheet.hidden = true;
+    editCtx = null;
+  }
+
+  els.newPlay.addEventListener('click', function () { openPlayForm(null); });
+  els.ppEdit.addEventListener('click', function () { if (current && current.play_date) openPlayForm(current); });
+  els.pfCancel.addEventListener('click', closePlayForm);
+  els.playSheet.addEventListener('click', function (ev) { if (ev.target === els.playSheet) closePlayForm(); });
+
+  els.playForm.addEventListener('submit', function (ev) {
+    ev.preventDefault();
+    var name = els.pfName.value.replace(/\s+/g, ' ').trim();
+    var fee = els.pfFee.value.trim();
+    if (!name) return text(els.pfError, 'Give the open play a name.');
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(els.pfDate.value)) return text(els.pfError, 'Choose the date.');
+    if (!/^[0-9]{1,6}$/.test(fee)) return text(els.pfError, 'The fee is a number of pesos (0 for free).');
+    var row = { name: name, play_date: els.pfDate.value, start_time: els.pfTime.value || null, fee: Number(fee),
+      updated_by: 'phone' };
+    var play = editCtx && editCtx.play;
+    els.pfSave.disabled = true;
+    var done = play ? api('PATCH', 'open_plays?id=eq.' + encodeURIComponent(play.id), row) : api('POST', 'open_plays', row);
+    done.then(function (rows) {
+      closePlayForm();
+      toast(play ? 'Saved.' : name + ' is ready. Add players to its list.');
+      if (rows && rows[0]) {
+        if (play) {
+          current = rows[0];
+          paintPlay();
+        } else {
+          plays.push(rows[0]);
+          openPlay(rows[0].id);
+        }
+      }
+    }, function (err) {
+      els.pfSave.disabled = false;
+      text(els.pfError, err.message);
+    });
+  });
+
+  els.pfDrop.addEventListener('click', function () {
+    var play = editCtx && editCtx.play;
+    if (!play || !window.confirm('Cancel ' + play.name + '? Its list stays, but the laptop will not offer it.')) return;
+    api('PATCH', 'open_plays?id=eq.' + encodeURIComponent(play.id), { status: 'cancelled', updated_by: 'phone' }).then(function (rows) {
+      closePlayForm();
+      if (rows && rows[0]) {
+        current = rows[0];
+        paintPlay();
+      }
+      toast(play.name + ' is cancelled.');
+    }, function (err) { text(els.pfError, err.message); });
+  });
+
+  /* ------------------------------------------------- set up, sign in */
+
+  els.setupForm.addEventListener('submit', function (ev) {
+    ev.preventDefault();
+    var url = projectUrl(els.setupUrl.value);
+    var key = els.setupKey.value.trim();
+    if (!url) return text(els.setupError, 'The project address looks like https://abcdefgh.supabase.co');
+    if (!/^[A-Za-z0-9._\-]{20,1024}$/.test(key)) return text(els.setupError, 'Paste the publishable key.');
+    cfg = { url: url, key: key };
+    save(CONFIG_KEY, cfg);
+    show('login');
+  });
+
+  els.setupAgain.addEventListener('click', function () {
+    els.setupUrl.value = cfg ? cfg.url : '';
+    els.setupKey.value = cfg ? cfg.key : '';
+    show('setup');
+  });
+
+  els.loginForm.addEventListener('submit', function (ev) {
+    ev.preventDefault();
+    var email = els.loginEmail.value.trim();
+    var password = els.loginPassword.value;
+    text(els.loginError, '');
+    if (!email || !password) return text(els.loginError, 'Type the email and password.');
+    els.loginSave.disabled = true;
+    auth('password', { email: email, password: password }).then(function () {
+      els.loginPassword.value = '';
+      els.loginSave.disabled = false;
+      goPlays();
+    }, function (err) {
+      els.loginSave.disabled = false;
+      text(els.loginError, err.status === 400 ? 'The email or password is wrong.' : err.message);
+    });
+  });
+
+  els.signOut.addEventListener('click', function () {
+    var t = session && session.access_token;
+    session = null;
+    save(SESSION_KEY, null);
+    if (t && cfg) {
+      timedFetch(cfg.url + '/auth/v1/logout', { method: 'POST', headers: { apikey: cfg.key, Authorization: 'Bearer ' + t } })
+        .catch(function () { /* signed out here anyway */ });
+    }
+    show('login');
+  });
+
+  /* ------------------------------------------------------- navigation */
+
+  function setHash(hash) {
+    if (window.location.hash !== hash) window.history.pushState(null, '', hash);
+  }
+
+  function goPlays() {
+    current = null;
+    setHash('#/');
+    show('plays');
+    loadPlays();
+    loadRoster();
+  }
+
+  els.back.addEventListener('click', goPlays);
+  els.refresh.addEventListener('click', function () {
+    reload();
+    toast('Up to date.');
+  });
+
+  window.addEventListener('popstate', route);
+  document.addEventListener('visibilitychange', function () {
+    if (document.visibilityState === 'visible' && (view === 'plays' || view === 'play')) reload();
+  });
+
+  function loadRoster() {
+    api('GET', 'roster?select=name&order=name.asc').then(function (rows) {
+      clear(els.roster);
+      (rows || []).forEach(function (r) {
+        var opt = document.createElement('option');
+        opt.value = r.name;
+        els.roster.appendChild(opt);
+      });
+    }, function () { /* suggestions are a nicety */ });
+  }
+
+  function route() {
+    var m = /^#\/play\/([0-9A-Za-z-]+)$/.exec(window.location.hash);
+    if (m) {
+      openPlay(m[1]);
+      loadRoster();
+    } else {
+      goPlays();
+    }
+  }
+
+  function boot() {
+    // The QR code from the laptop: #u=<project address>&k=<publishable key>.
+    var hash = window.location.hash;
+    if (/^#u=/.test(hash)) {
+      var params = {};
+      hash.slice(1).split('&').forEach(function (part) {
+        var kv = part.split('=');
+        params[kv[0]] = decodeURIComponent(kv[1] || '');
+      });
+      var url = projectUrl(params.u);
+      if (url && params.k) {
+        cfg = { url: url, key: params.k };
+        save(CONFIG_KEY, cfg);
+      }
+      window.history.replaceState(null, '', window.location.pathname);
+    }
+    if (!cfg) return show('setup');
+    if (!session) return show('login');
+    route();
+  }
+
+  boot();
+})();
