@@ -54,7 +54,7 @@
     <button type="button" class="btn btn-primary btn-wide" id="new-play">+ New open play</button>
     <h2 class="sec">Coming up</h2>
     <div id="plays-next" class="cards"></div>
-    <p class="note" id="plays-next-empty" hidden>No open plays coming up. Make one with <strong>New open play</strong>.</p>
+    <p class="note" id="plays-next-empty" hidden>No open plays coming up. Make one with <strong>New open play</strong>: choose the day and start time.</p>
     <h2 class="sec" id="plays-past-title" hidden>Earlier</h2>
     <div id="plays-past" class="cards"></div>
   </section>
@@ -98,8 +98,7 @@
 <div class="sheet-back" id="play-sheet" hidden>
   <form class="sheet" id="play-form" novalidate role="dialog" aria-modal="true" aria-labelledby="play-form-title">
     <h2 id="play-form-title">New open play</h2>
-    <label class="field"><span>Name</span>
-      <input type="text" id="pf-name" maxlength="60" autocomplete="off"></label>
+    <p class="pf-name" id="pf-name"></p>
     <div class="row2">
       <label class="field"><span>Date</span><input type="date" id="pf-date"></label>
       <label class="field"><span>Start</span><input type="time" id="pf-time"></label>
@@ -130,6 +129,9 @@
       <input type="text" id="pay-ref" inputmode="numeric" pattern="[0-9]*" maxlength="4" autocomplete="off"></label>
     <label class="field" id="pay-amount-field" hidden><span>Amount (&#8369;)</span>
       <input type="text" id="pay-amount" inputmode="numeric" pattern="[0-9]*" maxlength="6" autocomplete="off"></label>
+    <p class="help pay-fee" id="pay-fee" hidden></p>
+    <label class="field" id="pay-move-field" hidden><span>Can't come?</span>
+      <select id="pay-move"></select></label>
     <p class="error" id="pay-error" role="alert"></p>
     <div class="actions">
       <button type="button" class="btn btn-danger-text" id="pay-remove">Take off the list</button>

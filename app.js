@@ -33,6 +33,7 @@
     'sign-out', 'play-sheet', 'play-form', 'play-form-title', 'pf-name', 'pf-date', 'pf-time', 'pf-fee',
     'pf-error', 'pf-drop', 'pf-cancel', 'pf-save', 'sheet', 'pay-form', 'pay-name', 'pay-here', 'pay-unpaid',
     'pay-gcash', 'pay-cash', 'pay-ref-field', 'pay-ref', 'pay-amount-field', 'pay-amount', 'pay-error',
+    'pay-fee', 'pay-move-field', 'pay-move',
     'pay-remove', 'pay-cancel', 'pay-save', 'toast'
   ].forEach(function (id) { els[id.replace(/-([a-z])/g, function (m, c) { return c.toUpperCase(); })] = $(id); });
 
@@ -125,14 +126,49 @@
     return Math.round(s / 86400) + ' days ago';
   }
 
-  function payText(e) {
-    if (e.pay === 'gcash') return 'GCash ·' + (e.gcash_ref || '');
-    if (e.pay === 'cash') return 'Cash';
-    return 'Not paid';
+  /* The reserve: one list (the same id on the laptop) of players who paid
+     and wait for an open play not scheduled yet. */
+  var RESERVE_ID = '00000000-0000-4000-a000-000000000001';
+  var MONTHS = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September',
+    'October', 'November', 'December'];
+
+  function isReserve(p) {
+    return !!p && (p.kind === 'reserve' || p.id === RESERVE_ID);
   }
 
-  function totals(list) {
-    var t = { registered: 0, paid: 0, unpaid: 0, here: 0, gcash: 0, cash: 0 };
+  /* An open play's name: its date and start time, "December 19, 2026 ·
+     5:00 PM" (as the laptop names it). */
+  function playName(date, time) {
+    var m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(date || '');
+    if (!m) return 'Open Play';
+    var name = MONTHS[Number(m[2]) - 1] + ' ' + Number(m[3]) + ', ' + m[1];
+    return time ? name + ' · ' + clock(time) : name;
+  }
+
+  function dated(p) {
+    return p.name === playName(p.play_date, p.start_time);
+  }
+
+  /* 'unpaid', 'paid', 'partial' (less than the fee), 'over' (more). */
+  function payState(e, fee) {
+    if (e.pay !== 'gcash' && e.pay !== 'cash') return 'unpaid';
+    var amount = Number(e.amount || 0);
+    fee = Number(fee || 0);
+    if (fee && amount < fee) return 'partial';
+    if (fee && amount > fee) return 'over';
+    return 'paid';
+  }
+
+  function payText(e, fee) {
+    var base = e.pay === 'gcash' ? 'GCash ·' + (e.gcash_ref || '') : e.pay === 'cash' ? 'Cash' : 'Not paid';
+    var state = payState(e, fee);
+    if (state === 'partial') return base + ' · partly paid ' + peso(e.amount);
+    if (state === 'over') return base + ' · ' + peso(Number(e.amount) - Number(fee)) + ' to give back';
+    return base;
+  }
+
+  function totals(list, fee) {
+    var t = { registered: 0, paid: 0, unpaid: 0, here: 0, gcash: 0, cash: 0, partial: 0, owed: 0 };
     list.forEach(function (e) {
       if (e.removed) return;
       t.registered += 1;
@@ -140,6 +176,10 @@
       if (e.pay === 'gcash' || e.pay === 'cash') {
         t.paid += 1;
         t[e.pay] += e.amount || 0;
+        if (payState(e, fee) === 'partial') {
+          t.partial += 1;
+          t.owed += Number(fee) - Number(e.amount || 0);
+        }
       } else {
         t.unpaid += 1;
       }
@@ -328,7 +368,7 @@
 
   function loadPlays() {
     banner('');
-    return api('GET', 'open_plays?select=*&play_date=gte.' + today(-30) +
+    return api('GET', 'open_plays?select=*&or=(play_date.gte.' + today(-30) + ',kind.eq.reserve)' +
       '&order=play_date.asc,start_time.asc').then(function (rows) {
       plays = rows || [];
       if (!plays.length) return [];
@@ -337,7 +377,7 @@
     }).then(function (rows) {
       counts = {};
       plays.forEach(function (p) {
-        counts[p.id] = totals((rows || []).filter(function (e) { return e.open_play_id === p.id; }));
+        counts[p.id] = totals((rows || []).filter(function (e) { return e.open_play_id === p.id; }), isReserve(p) ? 0 : p.fee);
       });
       paintPlays();
       loadLaptop();
@@ -356,12 +396,14 @@
     var card = h('button', 'card play-card st-' + p.status);
     card.type = 'button';
     card.appendChild(h('div', 'pc-name', p.name));
-    card.appendChild(h('div', 'pc-when', dayText(p.play_date) + (p.start_time ? ', ' + clock(p.start_time) : '') +
+    card.appendChild(h('div', 'pc-when', isReserve(p) ? 'Paid, waiting for an open play not scheduled yet'
+      : (dated(p) ? dayText(p.play_date) : dayText(p.play_date) + (p.start_time ? ', ' + clock(p.start_time) : '')) +
       ' · ' + peso(p.fee) + ' fee'));
     var line = h('div', 'pc-line', [
       h('span', null, plural(t.registered, 'player', 'players')),
       h('span', 'ok', t.paid + ' paid · ' + peso(t.gcash + t.cash)),
-      t.unpaid ? h('span', 'warn', t.unpaid + ' not paid') : null
+      t.unpaid ? h('span', 'warn', t.unpaid + ' not paid') : null,
+      t.partial ? h('span', 'warn', t.partial + ' partly paid') : null
     ]);
     card.appendChild(line);
     var st = statusText(p);
@@ -371,10 +413,13 @@
   }
 
   function paintPlays() {
-    var next = plays.filter(function (p) { return p.play_date >= today(0) || p.status === 'started'; });
-    var past = plays.filter(function (p) { return next.indexOf(p) < 0; }).reverse();
+    var reserve = plays.filter(isReserve)[0];
+    var rest = plays.filter(function (p) { return !isReserve(p); });
+    var next = rest.filter(function (p) { return p.play_date >= today(0) || p.status === 'started'; });
+    var past = rest.filter(function (p) { return next.indexOf(p) < 0; }).reverse();
     clear(els.playsNext);
     clear(els.playsPast);
+    if (reserve && (counts[reserve.id] || {}).registered) els.playsNext.appendChild(playCard(reserve));
     next.forEach(function (p) { els.playsNext.appendChild(playCard(p)); });
     past.forEach(function (p) { els.playsPast.appendChild(playCard(p)); });
     els.playsNextEmpty.hidden = next.length > 0;
@@ -412,16 +457,21 @@
     var p = current;
     text(els.barTitle, p.name || 'Open play');
     if (!p.play_date) return;
-    text(els.ppWhen, dayText(p.play_date) + (p.start_time ? ', ' + clock(p.start_time) : '') + ' · ' + peso(p.fee) + ' per player');
-    text(els.ppStatus, statusText(p));
-    var t = totals(entries);
+    els.ppEdit.hidden = isReserve(p);
+    text(els.ppWhen, isReserve(p) ? 'Players who paid and wait for an open play not scheduled yet. When there is one, ' +
+      'tap a player and move them to it (their payment goes with them).'
+      : (dated(p) ? dayText(p.play_date) : dayText(p.play_date) + (p.start_time ? ', ' + clock(p.start_time) : '')) +
+      ' · ' + peso(p.fee) + ' per player');
+    text(els.ppStatus, isReserve(p) ? '' : statusText(p));
+    var t = totals(entries, isReserve(p) ? 0 : p.fee);
     clear(els.ppTotals);
     els.ppTotals.appendChild(h('div', 'tot', [h('b', null, String(t.registered)), h('span', null, 'on the list')]));
     els.ppTotals.appendChild(h('div', 'tot ok', [h('b', null, String(t.paid)), h('span', null, 'paid')]));
     els.ppTotals.appendChild(h('div', 'tot warn', [h('b', null, String(t.unpaid)), h('span', null, 'not paid')]));
     els.ppTotals.appendChild(h('div', 'tot', [h('b', null, String(t.here)), h('span', null, 'here')]));
     els.ppTotals.appendChild(h('div', 'tot-money', 'Collected ' + peso(t.gcash + t.cash) +
-      ' · GCash ' + peso(t.gcash) + ' · Cash ' + peso(t.cash)));
+      ' · GCash ' + peso(t.gcash) + ' · Cash ' + peso(t.cash) +
+      (t.partial ? ' · ' + t.partial + ' partly paid: ' + peso(t.owed) + ' to collect' : '')));
     var winners = Array.isArray(p.winners) ? p.winners : [];
     els.ppWinners.hidden = !winners.length;
     clear(els.ppWinners);
@@ -449,7 +499,10 @@
       btn.type = 'button';
       btn.appendChild(h('span', 'e-name', e.name));
       if (e.here) btn.appendChild(h('span', 'e-here', 'Here'));
-      btn.appendChild(h('span', 'e-pay pay-' + e.pay, payText(e)));
+      var fee = isReserve(current) ? 0 : current.fee;
+      var state = payState(e, fee);
+      btn.appendChild(h('span', 'e-pay pay-' + e.pay + (state === 'partial' || state === 'over' ? ' pay-partial' : ''),
+        payText(e, fee)));
       btn.addEventListener('click', function () { openPay(e); });
       li.appendChild(btn);
       els.entries.appendChild(li);
@@ -531,7 +584,86 @@
     els.payRefField.hidden = pay !== 'gcash';
     els.payAmountField.hidden = pay === 'unpaid';
     text(els.payError, '');
+    paintPayFee();
   }
+
+  /* Under the amount: what is still to pay, or to give back. */
+  function paintPayFee() {
+    if (!payCtx) return;
+    var fee = isReserve(current) ? 0 : Number(current.fee || 0);
+    var amount = els.payAmount.value.trim();
+    var note = '';
+    if (fee && payCtx.pay !== 'unpaid' && /^[0-9]{1,6}$/.test(amount)) {
+      var paid = Number(amount);
+      note = paid < fee ? 'Partly paid: ' + peso(fee - paid) + ' still to pay (the fee is ' + peso(fee) + ').'
+        : paid > fee ? peso(paid - fee) + ' more than the fee (' + peso(fee) + ').' : 'Paid in full.';
+    }
+    text(els.payFee, note);
+    els.payFee.className = 'help pay-fee' + (note === 'Paid in full.' ? ' pay-full' : '');
+    els.payFee.hidden = !note;
+  }
+
+  /* Move to: the open plays coming up, and the reserve. */
+  function paintMove(e) {
+    clear(els.payMove);
+    var first = document.createElement('option');
+    first.value = '';
+    first.textContent = 'Move to another open play…';
+    els.payMove.appendChild(first);
+    var targets = plays.filter(function (p) {
+      return !isReserve(p) && p.id !== current.id && p.status === 'open' && p.play_date >= today(0);
+    });
+    if (!isReserve(current)) targets.push({ id: RESERVE_ID, kind: 'reserve', name: 'Reserve (no open play yet)' });
+    targets.forEach(function (p) {
+      var opt = document.createElement('option');
+      opt.value = p.id;
+      var diff = '';
+      if (!isReserve(p) && e.pay !== 'unpaid' && p.fee && Number(e.amount || 0) !== Number(p.fee)) {
+        diff = Number(e.amount || 0) > p.fee ? ' · ' + peso(Number(e.amount) - p.fee) + ' to give back'
+          : ' · ' + peso(p.fee - Number(e.amount || 0)) + ' more to pay';
+      }
+      opt.textContent = p.name + diff;
+      els.payMove.appendChild(opt);
+    });
+    els.payMoveField.hidden = !targets.length || e.here;
+  }
+
+  /* The reserve on the online lists (made the first time; the laptop uses
+     the same id, so there is only ever one). */
+  function ensureReserve() {
+    return api('GET', 'open_plays?select=id&id=eq.' + RESERVE_ID).then(function (rows) {
+      if (rows && rows.length) return null;
+      return api('POST', 'open_plays', { id: RESERVE_ID, name: 'Reserve', kind: 'reserve', play_date: today(0),
+        fee: 0, updated_by: 'phone' }).catch(function (err) {
+        if (!err || err.code !== '23505') throw err;   // made meanwhile elsewhere
+      });
+    });
+  }
+
+  els.payMove.addEventListener('change', function () {
+    var ctx = payCtx;
+    var id = els.payMove.value;
+    if (!ctx || !id) return;
+    var target = id === RESERVE_ID ? { id: RESERVE_ID, name: 'the reserve' }
+      : plays.filter(function (p) { return p.id === id; })[0];
+    if (!target) return;
+    var e = ctx.entry;
+    els.payMove.disabled = true;
+    (id === RESERVE_ID ? ensureReserve() : Promise.resolve()).then(function () {
+      return api('POST', 'entries', { open_play_id: id, name: e.name, pay: e.pay, gcash_ref: e.gcash_ref,
+        amount: e.amount, paid_at: e.paid_at, added_by: 'phone', updated_by: 'phone' });
+    }).then(function () {
+      return patchEntry(e, { removed: true });
+    }).then(function () {
+      els.payMove.disabled = false;
+      closePay();
+      toast(e.name + ' moved to ' + target.name + ', with their payment.');
+    }, function (err) {
+      els.payMove.disabled = false;
+      els.payMove.value = '';
+      text(els.payError, err && err.code === '23505' ? e.name + ' is already on that list.' : err.message);
+    });
+  });
 
   function openPay(e) {
     payCtx = { entry: e, pay: e.pay || 'unpaid' };
@@ -541,6 +673,7 @@
     els.payRef.value = e.gcash_ref || '';
     els.payAmount.value = String(e.amount !== null && e.amount !== undefined ? e.amount : current.fee || 0);
     setPay(payCtx.pay);
+    paintMove(e);
     els.sheet.hidden = false;
     els.paySave.disabled = false;
     els.paySave.focus();
@@ -557,6 +690,7 @@
     els.payRef.focus();
   });
   els.payCash.addEventListener('click', function () { setPay('cash'); });
+  els.payAmount.addEventListener('input', paintPayFee);
   els.payCancel.addEventListener('click', closePay);
   els.sheet.addEventListener('click', function (ev) { if (ev.target === els.sheet) closePay(); });
 
@@ -598,7 +732,9 @@
     els.paySave.disabled = true;
     patchEntry(ctx.entry, change).then(function () {
       closePay();
-      toast(ctx.entry.name + (ctx.pay === 'unpaid' ? ': not paid.' : ': paid.'));
+      var fee = isReserve(current) ? 0 : Number(current.fee || 0);
+      toast(ctx.entry.name + (ctx.pay === 'unpaid' ? ': not paid.' : fee && change.amount < fee
+        ? ': partly paid, ' + peso(change.amount) + ' of ' + peso(fee) + '.' : ': paid.'));
     }, function (err) {
       els.paySave.disabled = false;
       text(els.payError, err.message);
@@ -622,17 +758,24 @@
   function openPlayForm(play) {
     editCtx = { play: play };
     text(els.playFormTitle, play ? 'Edit open play' : 'New open play');
-    var last = plays.length ? plays[plays.length - 1] : null;
-    els.pfName.value = play ? play.name : 'Open Play';
+    var last = plays.filter(function (p) { return !isReserve(p); }).slice(-1)[0] || null;
     els.pfDate.value = play ? play.play_date : today(0);
-    els.pfTime.value = play && play.start_time ? String(play.start_time).slice(0, 5) : (last && last.start_time ? String(last.start_time).slice(0, 5) : '18:00');
+    els.pfTime.value = play && play.start_time ? String(play.start_time).slice(0, 5) : (last && last.start_time ? String(last.start_time).slice(0, 5) : '17:00');
     els.pfFee.value = String(play ? play.fee : (last ? last.fee : 150));
     els.pfDrop.hidden = !play || play.status === 'ended' || play.status === 'cancelled';
     text(els.pfError, '');
     els.pfSave.disabled = false;
+    paintPfName();
     els.playSheet.hidden = false;
-    els.pfName.focus();
+    els.pfDate.focus();
   }
+
+  function paintPfName() {
+    text(els.pfName, els.pfDate.value ? playName(els.pfDate.value, els.pfTime.value) : '');
+  }
+
+  els.pfDate.addEventListener('input', paintPfName);
+  els.pfTime.addEventListener('input', paintPfName);
 
   function closePlayForm() {
     els.playSheet.hidden = true;
@@ -646,19 +789,25 @@
 
   els.playForm.addEventListener('submit', function (ev) {
     ev.preventDefault();
-    var name = els.pfName.value.replace(/\s+/g, ' ').trim();
     var fee = els.pfFee.value.trim();
-    if (!name) return text(els.pfError, 'Give the open play a name.');
     if (!/^\d{4}-\d{2}-\d{2}$/.test(els.pfDate.value)) return text(els.pfError, 'Choose the date.');
     if (!/^[0-9]{1,6}$/.test(fee)) return text(els.pfError, 'The fee is a number of pesos (0 for free).');
+    var name = playName(els.pfDate.value, els.pfTime.value);
     var row = { name: name, play_date: els.pfDate.value, start_time: els.pfTime.value || null, fee: Number(fee),
       updated_by: 'phone' };
     var play = editCtx && editCtx.play;
+    // An older open play with a title keeps it unless it is rescheduled.
+    if (play && play.play_date === row.play_date && String(play.start_time || '').slice(0, 5) === (row.start_time || '')) {
+      delete row.name;
+    }
     els.pfSave.disabled = true;
     var done = play ? api('PATCH', 'open_plays?id=eq.' + encodeURIComponent(play.id), row) : api('POST', 'open_plays', row);
     done.then(function (rows) {
       closePlayForm();
       toast(play ? 'Saved.' : name + ' is ready. Add players to its list.');
+      if (!play && plays.some(function (p) { return isReserve(p) && (counts[p.id] || {}).registered; })) {
+        toast(name + ' is ready. Players are waiting in the reserve: open it and move them here.');
+      }
       if (rows && rows[0]) {
         if (play) {
           current = rows[0];

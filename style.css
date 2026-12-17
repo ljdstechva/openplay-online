@@ -37,7 +37,8 @@ body {
 }
 
 button,
-input {
+input,
+select {
   font: inherit;
   color: inherit;
 }
@@ -147,7 +148,8 @@ input[type="email"],
 input[type="password"],
 input[type="url"],
 input[type="date"],
-input[type="time"] {
+input[type="time"],
+select {
   width: 100%;
   min-height: 48px;
   padding: 10px 12px;
@@ -158,6 +160,7 @@ input[type="time"] {
 }
 
 input:focus,
+select:focus,
 button:focus-visible {
   outline: 2px solid var(--ball);
   outline-offset: 1px;
@@ -474,6 +477,28 @@ button:focus-visible {
   background: rgba(255, 181, 71, 0.14);
   border-color: rgba(255, 181, 71, 0.5);
   color: var(--warn);
+}
+
+.pay-gcash.pay-partial,
+.pay-cash.pay-partial {
+  background: rgba(255, 181, 71, 0.14);
+  border-color: rgba(255, 181, 71, 0.5);
+  color: var(--warn);
+}
+
+.pf-name {
+  margin: 0;
+  font-size: 18px;
+  font-weight: 800;
+}
+
+.sheet .pay-fee {
+  margin: 0;
+  color: var(--warn);
+}
+
+.sheet .pay-fee.pay-full {
+  color: var(--ink-2);
 }
 
 .pay-gcash,
