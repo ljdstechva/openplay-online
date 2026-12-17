@@ -358,7 +358,7 @@
   }
 
   function loadLaptop() {
-    return api('GET', 'laptop?select=seen_at,night,version&id=eq.1').then(function (rows) {
+    return api('GET', 'dianes_pickleball_laptop?select=seen_at,night,version&id=eq.1').then(function (rows) {
       laptop = rows && rows[0] ? rows[0] : null;
       paintFoot();
     }, function () { /* the footer is a nicety */ });
@@ -368,12 +368,12 @@
 
   function loadPlays() {
     banner('');
-    return api('GET', 'open_plays?select=*&or=(play_date.gte.' + today(-30) + ',kind.eq.reserve)' +
+    return api('GET', 'dianes_pickleball_open_plays?select=*&or=(play_date.gte.' + today(-30) + ',kind.eq.reserve)' +
       '&order=play_date.asc,start_time.asc').then(function (rows) {
       plays = rows || [];
       if (!plays.length) return [];
       var ids = plays.map(function (p) { return p.id; }).join(',');
-      return api('GET', 'entries?select=open_play_id,pay,amount,here,removed&removed=eq.false&open_play_id=in.(' + ids + ')');
+      return api('GET', 'dianes_pickleball_entries?select=open_play_id,pay,amount,here,removed&removed=eq.false&open_play_id=in.(' + ids + ')');
     }).then(function (rows) {
       counts = {};
       plays.forEach(function (p) {
@@ -437,8 +437,8 @@
       setHash('#/play/' + id);
     }
     return Promise.all([
-      api('GET', 'open_plays?select=*&id=eq.' + encodeURIComponent(id)),
-      api('GET', 'entries?select=*&removed=eq.false&open_play_id=eq.' + encodeURIComponent(id) + '&order=name.asc')
+      api('GET', 'dianes_pickleball_open_plays?select=*&id=eq.' + encodeURIComponent(id)),
+      api('GET', 'dianes_pickleball_entries?select=*&removed=eq.false&open_play_id=eq.' + encodeURIComponent(id) + '&order=name.asc')
     ]).then(function (got) {
       if (!got[0] || !got[0][0]) {
         toast('That open play is gone.', true);
@@ -537,7 +537,7 @@
       return;
     }
     els.addSave.disabled = true;
-    api('POST', 'entries', { open_play_id: current.id, name: name, added_by: 'phone', updated_by: 'phone' }).then(function (rows) {
+    api('POST', 'dianes_pickleball_entries', { open_play_id: current.id, name: name, added_by: 'phone', updated_by: 'phone' }).then(function (rows) {
       els.addSave.disabled = false;
       els.addName.value = '';
       if (rows && rows[0]) {
@@ -631,9 +631,9 @@
   /* The reserve on the online lists (made the first time; the laptop uses
      the same id, so there is only ever one). */
   function ensureReserve() {
-    return api('GET', 'open_plays?select=id&id=eq.' + RESERVE_ID).then(function (rows) {
+    return api('GET', 'dianes_pickleball_open_plays?select=id&id=eq.' + RESERVE_ID).then(function (rows) {
       if (rows && rows.length) return null;
-      return api('POST', 'open_plays', { id: RESERVE_ID, name: 'Reserve', kind: 'reserve', play_date: today(0),
+      return api('POST', 'dianes_pickleball_open_plays', { id: RESERVE_ID, name: 'Reserve', kind: 'reserve', play_date: today(0),
         fee: 0, updated_by: 'phone' }).catch(function (err) {
         if (!err || err.code !== '23505') throw err;   // made meanwhile elsewhere
       });
@@ -650,7 +650,7 @@
     var e = ctx.entry;
     els.payMove.disabled = true;
     (id === RESERVE_ID ? ensureReserve() : Promise.resolve()).then(function () {
-      return api('POST', 'entries', { open_play_id: id, name: e.name, pay: e.pay, gcash_ref: e.gcash_ref,
+      return api('POST', 'dianes_pickleball_entries', { open_play_id: id, name: e.name, pay: e.pay, gcash_ref: e.gcash_ref,
         amount: e.amount, paid_at: e.paid_at, added_by: 'phone', updated_by: 'phone' });
     }).then(function () {
       return patchEntry(e, { removed: true });
@@ -696,7 +696,7 @@
 
   function patchEntry(entry, change) {
     change.updated_by = 'phone';
-    return api('PATCH', 'entries?id=eq.' + encodeURIComponent(entry.id), change).then(function (rows) {
+    return api('PATCH', 'dianes_pickleball_entries?id=eq.' + encodeURIComponent(entry.id), change).then(function (rows) {
       var row = rows && rows[0];
       if (!row) throw new Error('That player is no longer on the list.');
       entries = entries.map(function (e) { return e.id === row.id ? row : e; }).filter(function (e) { return !e.removed; });
@@ -801,7 +801,7 @@
       delete row.name;
     }
     els.pfSave.disabled = true;
-    var done = play ? api('PATCH', 'open_plays?id=eq.' + encodeURIComponent(play.id), row) : api('POST', 'open_plays', row);
+    var done = play ? api('PATCH', 'dianes_pickleball_open_plays?id=eq.' + encodeURIComponent(play.id), row) : api('POST', 'dianes_pickleball_open_plays', row);
     done.then(function (rows) {
       closePlayForm();
       toast(play ? 'Saved.' : name + ' is ready. Add players to its list.');
@@ -826,7 +826,7 @@
   els.pfDrop.addEventListener('click', function () {
     var play = editCtx && editCtx.play;
     if (!play || !window.confirm('Cancel ' + play.name + '? Its list stays, but the laptop will not offer it.')) return;
-    api('PATCH', 'open_plays?id=eq.' + encodeURIComponent(play.id), { status: 'cancelled', updated_by: 'phone' }).then(function (rows) {
+    api('PATCH', 'dianes_pickleball_open_plays?id=eq.' + encodeURIComponent(play.id), { status: 'cancelled', updated_by: 'phone' }).then(function (rows) {
       closePlayForm();
       if (rows && rows[0]) {
         current = rows[0];
@@ -909,7 +909,7 @@
   });
 
   function loadRoster() {
-    api('GET', 'roster?select=name&order=name.asc').then(function (rows) {
+    api('GET', 'dianes_pickleball_roster?select=name&order=name.asc').then(function (rows) {
       clear(els.roster);
       (rows || []).forEach(function (r) {
         var opt = document.createElement('option');
