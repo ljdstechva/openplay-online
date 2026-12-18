@@ -111,6 +111,12 @@
     </div>
     <label class="field"><span>Fee per player (&#8369;)</span>
       <input type="text" id="pf-fee" inputmode="numeric" pattern="[0-9]*" maxlength="6" autocomplete="off"></label>
+    <div class="row2">
+      <label class="field"><span>Player limit</span>
+        <input type="text" id="pf-max" inputmode="numeric" pattern="[0-9]*" maxlength="3" autocomplete="off" placeholder="No limit"></label>
+      <label class="field"><span>How many hours</span>
+        <input type="text" id="pf-hours" inputmode="decimal" maxlength="4" autocomplete="off" placeholder="Not set"></label>
+    </div>
     <p class="error" id="pf-error" role="alert"></p>
     <div class="actions">
       <button type="button" class="btn btn-danger-text" id="pf-drop" hidden>Cancel this open play</button>

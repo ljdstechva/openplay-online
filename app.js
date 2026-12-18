@@ -32,7 +32,7 @@
     'v-plays', 'new-play', 'plays-next', 'plays-next-empty', 'plays-past-title', 'plays-past',
     'v-play', 'pp-when', 'pp-status', 'pp-totals', 'pp-winners', 'pp-edit', 'pp-csv', 'add-form', 'add-name',
     'roster', 'add-save', 'add-error', 'entries', 'entries-empty', 'foot', 'foot-laptop', 'foot-user',
-    'sign-out', 'play-sheet', 'play-form', 'play-form-title', 'pf-name', 'pf-date', 'pf-time', 'pf-fee',
+    'sign-out', 'play-sheet', 'play-form', 'play-form-title', 'pf-name', 'pf-date', 'pf-time', 'pf-fee', 'pf-max', 'pf-hours',
     'pf-error', 'pf-drop', 'pf-cancel', 'pf-save', 'sheet', 'pay-form', 'pay-name', 'pay-here', 'pay-unpaid',
     'pay-gcash', 'pay-cash', 'pay-ref-field', 'pay-ref', 'pay-amount-field', 'pay-amount', 'pay-error',
     'pay-fee', 'pay-move-field', 'pay-move',
@@ -150,6 +150,44 @@
     return time ? name + ' · ' + clock(time) : name;
   }
 
+  /* An open play's player limit (0: none) and hours (null: not said), kept
+     as small JSON in its note: {"max": 24, "hours": 3}. As the laptop reads
+     it (service.py, _plan). */
+  function plan(p) {
+    var note = null;
+    try {
+      note = JSON.parse((p && p.note) || '{}');
+    } catch (err) { /* words, not a plan */ }
+    var max = note ? note.max : 0;
+    var hours = note ? note.hours : null;
+    return { max: typeof max === 'number' && max >= 2 && max <= 200 ? Math.floor(max) : 0,
+      hours: typeof hours === 'number' && hours >= 0 && hours <= 16 ? hours : null };
+  }
+
+  function planNote(max, hours) {
+    var note = {};
+    if (max) note.max = max;
+    if (hours !== null) note.hours = hours;
+    return max || hours !== null ? JSON.stringify(note) : null;
+  }
+
+  /* {entry id: place on the waitlist (1 is next)}: everyone after the first
+     `max` put on the list, as on the laptop (service.py, _waitlist). */
+  function waitlist(p, list) {
+    var max = plan(p).max;
+    var waits = {};
+    if (!max || isReserve(p) || p.status === 'ended' || p.status === 'cancelled') return waits;
+    var place = 0;
+    list.filter(function (e) { return !e.removed; }).sort(function (a, b) {
+      var x = (a.created_at || '') + '|' + a.id;
+      var y = (b.created_at || '') + '|' + b.id;
+      return x < y ? -1 : x > y ? 1 : 0;
+    }).slice(max).forEach(function (e) {
+      if (!e.here) waits[e.id] = ++place;   // let in anyway by the organizer: not waiting
+    });
+    return waits;
+  }
+
   function dated(p) {
     return p.name === playName(p.play_date, p.start_time);
   }
@@ -172,8 +210,10 @@
     return base;
   }
 
-  function totals(list, fee) {
-    var t = { registered: 0, paid: 0, unpaid: 0, here: 0, gcash: 0, cash: 0, partial: 0, owed: 0 };
+  /* `waits`: the waitlist, who have nothing to pay until they get a place. */
+  function totals(list, fee, waits) {
+    waits = waits || {};
+    var t = { waitlist: Object.keys(waits).length, registered: 0, paid: 0, unpaid: 0, here: 0, gcash: 0, cash: 0, partial: 0, owed: 0 };
     list.forEach(function (e) {
       if (e.removed) return;
       t.registered += 1;
@@ -185,7 +225,7 @@
           t.partial += 1;
           t.owed += Number(fee) - Number(e.amount || 0);
         }
-      } else {
+      } else if (!waits[e.id]) {
         t.unpaid += 1;
       }
     });
@@ -201,6 +241,8 @@
     clearTimeout(toastTimer);
     toastTimer = setTimeout(function () { els.toast.hidden = true; }, bad ? 6000 : 3000);
   }
+
+  els.toast.addEventListener('click', function () { els.toast.hidden = true; });
 
   function banner(message) {
     els.banner.hidden = !message;
@@ -393,11 +435,12 @@
       plays = rows || [];
       if (!plays.length) return [];
       var ids = plays.map(function (p) { return p.id; }).join(',');
-      return api('GET', 'dianes_pickleball_entries?select=open_play_id,pay,amount,here,removed&removed=eq.false&open_play_id=in.(' + ids + ')');
+      return api('GET', 'dianes_pickleball_entries?select=id,created_at,open_play_id,pay,amount,here,removed&removed=eq.false&open_play_id=in.(' + ids + ')');
     }).then(function (rows) {
       counts = {};
       plays.forEach(function (p) {
-        counts[p.id] = totals((rows || []).filter(function (e) { return e.open_play_id === p.id; }), isReserve(p) ? 0 : p.fee);
+        var list = (rows || []).filter(function (e) { return e.open_play_id === p.id; });
+        counts[p.id] = totals(list, isReserve(p) ? 0 : p.fee, waitlist(p, list));
       });
       paintPlays();
       loadLaptop();
@@ -411,6 +454,14 @@
     return '';
   }
 
+  /* "18 players", or with a limit "18 of 20 players", "Full: 20 players". */
+  function placesText(p, t) {
+    var max = plan(p).max;
+    var inside = t.registered - t.waitlist;
+    if (!max || isReserve(p)) return plural(t.registered, 'player', 'players');
+    return inside < max ? inside + ' of ' + max + ' players' : 'Full: ' + plural(inside, 'player', 'players');
+  }
+
   function playCard(p) {
     var t = counts[p.id] || totals([]);
     var card = h('button', 'card play-card st-' + p.status);
@@ -420,7 +471,8 @@
       : (dated(p) ? dayText(p.play_date) : dayText(p.play_date) + (p.start_time ? ', ' + clock(p.start_time) : '')) +
       ' · ' + peso(p.fee) + ' fee'));
     var line = h('div', 'pc-line', [
-      h('span', null, plural(t.registered, 'player', 'players')),
+      h('span', null, placesText(p, t)),
+      t.waitlist ? h('span', 'warn', t.waitlist + ' on the waitlist') : null,
       h('span', 'ok', t.paid + ' paid · ' + peso(t.gcash + t.cash)),
       t.unpaid ? h('span', 'warn', t.unpaid + ' not paid') : null,
       t.partial ? h('span', 'warn', t.partial + ' partly paid') : null
@@ -482,11 +534,17 @@
     text(els.ppWhen, isReserve(p) ? 'Players who paid and wait for an open play not scheduled yet. When there is one, ' +
       'tap a player and move them to it (their payment goes with them).'
       : (dated(p) ? dayText(p.play_date) : dayText(p.play_date) + (p.start_time ? ', ' + clock(p.start_time) : '')) +
-      ' · ' + peso(p.fee) + ' per player');
+      ' · ' + peso(p.fee) + ' per player' + (plan(p).hours ? ' · ' + plural(plan(p).hours, 'hour', 'hours') : ''));
     text(els.ppStatus, isReserve(p) ? '' : statusText(p));
-    var t = totals(entries, isReserve(p) ? 0 : p.fee);
+    var waits = waitlist(p, entries);
+    var t = totals(entries, isReserve(p) ? 0 : p.fee, waits);
     clear(els.ppTotals);
-    els.ppTotals.appendChild(h('div', 'tot', [h('b', null, String(t.registered)), h('span', null, 'on the list')]));
+    var max = isReserve(p) ? 0 : plan(p).max;
+    els.ppTotals.appendChild(h('div', 'tot', [h('b', null, (t.registered - t.waitlist) + (max ? '/' + max : '')),
+      h('span', null, max && t.registered - t.waitlist >= max ? 'full' : 'on the list')]));
+    if (t.waitlist) {
+      els.ppTotals.appendChild(h('div', 'tot warn', [h('b', null, String(t.waitlist)), h('span', null, 'waitlist')]));
+    }
     els.ppTotals.appendChild(h('div', 'tot ok', [h('b', null, String(t.paid)), h('span', null, 'paid')]));
     els.ppTotals.appendChild(h('div', 'tot warn', [h('b', null, String(t.unpaid)), h('span', null, 'not paid')]));
     els.ppTotals.appendChild(h('div', 'tot', [h('b', null, String(t.here)), h('span', null, 'here')]));
@@ -507,12 +565,17 @@
   }
 
   function paintEntries() {
+    var waits = waitlist(current, entries);
     var shown = entries.filter(function (e) {
-      if (filter === 'unpaid') return e.pay === 'unpaid';
+      if (filter === 'unpaid') return e.pay === 'unpaid' && !waits[e.id];
       if (filter === 'paid') return e.pay !== 'unpaid';
       if (filter === 'here') return e.here;
       return true;
     });
+    // The waitlist under the others, in its order.
+    shown = shown.filter(function (e) { return !waits[e.id]; }).concat(shown.filter(function (e) {
+      return waits[e.id];
+    }).sort(function (a, b) { return waits[a.id] - waits[b.id]; }));
     clear(els.entries);
     shown.forEach(function (e) {
       var li = h('li');
@@ -520,10 +583,13 @@
       btn.type = 'button';
       btn.appendChild(h('span', 'e-name', e.name));
       if (e.here) btn.appendChild(h('span', 'e-here', 'Here'));
+      if (waits[e.id]) btn.appendChild(h('span', 'e-wait', 'Waitlist ' + waits[e.id]));
       var fee = isReserve(current) ? 0 : current.fee;
       var state = payState(e, fee);
-      btn.appendChild(h('span', 'e-pay pay-' + e.pay + (state === 'partial' || state === 'over' ? ' pay-partial' : ''),
-        payText(e, fee)));
+      if (!waits[e.id] || state !== 'unpaid') {   // on the waitlist: nothing to pay yet
+        btn.appendChild(h('span', 'e-pay pay-' + e.pay + (state === 'partial' || state === 'over' ? ' pay-partial' : ''),
+          payText(e, fee)));
+      }
       btn.addEventListener('click', function () { openPay(e); });
       li.appendChild(btn);
       els.entries.appendChild(li);
@@ -565,7 +631,9 @@
         entries.push(rows[0]);
         entries.sort(function (a, b) { return a.name.toLowerCase() < b.name.toLowerCase() ? -1 : 1; });
         paintPlay();
-        openPay(rows[0]);   // straight on to how they paid
+        var place = waitlist(current, entries)[rows[0].id];
+        if (place) toast('Full: ' + rows[0].name + ' is number ' + place + ' on the waitlist.');
+        else openPay(rows[0]);   // straight on to how they paid
       }
     }, function (err) {
       els.addSave.disabled = false;
@@ -688,6 +756,7 @@
 
   function openPay(e) {
     payCtx = { entry: e, pay: e.pay || 'unpaid' };
+    els.toast.hidden = true;   // it would cover the buttons
     text(els.payName, e.name);
     text(els.payHere, e.here ? 'Checked in at the venue' + (e.here_at ? ' at ' + timeOf(e.here_at) : '') + '.'
       : 'Not checked in at the venue yet.');
@@ -720,8 +789,13 @@
     return api('PATCH', 'dianes_pickleball_entries?id=eq.' + encodeURIComponent(entry.id), change).then(function (rows) {
       var row = rows && rows[0];
       if (!row) throw new Error('That player is no longer on the list.');
+      var waited = waitlist(current, entries);
       entries = entries.map(function (e) { return e.id === row.id ? row : e; }).filter(function (e) { return !e.removed; });
       paintPlay();
+      var waits = waitlist(current, entries);
+      // Who got the place of a player taken off a full list.
+      row._up = entries.filter(function (e) { return waited[e.id] && !waits[e.id] && e.id !== row.id; })
+        .map(function (e) { return e.name; });
       return row;
     });
   }
@@ -766,9 +840,10 @@
     var ctx = payCtx;
     if (!ctx) return;
     if (!window.confirm('Take ' + ctx.entry.name + ' off the list?')) return;
-    patchEntry(ctx.entry, { removed: true }).then(function () {
+    patchEntry(ctx.entry, { removed: true }).then(function (row) {
       closePay();
-      toast(ctx.entry.name + ' was taken off the list.');
+      toast(ctx.entry.name + ' was taken off the list.' + (row._up.length
+        ? ' ' + row._up.join(', ') + ' moves up from the waitlist: tell them!' : ''));
     }, function (err) {
       text(els.payError, err.message);
     });
@@ -778,11 +853,15 @@
 
   function openPlayForm(play) {
     editCtx = { play: play };
+    els.toast.hidden = true;
     text(els.playFormTitle, play ? 'Edit open play' : 'New open play');
     var last = plays.filter(function (p) { return !isReserve(p); }).slice(-1)[0] || null;
     els.pfDate.value = play ? play.play_date : today(0);
     els.pfTime.value = play && play.start_time ? String(play.start_time).slice(0, 5) : (last && last.start_time ? String(last.start_time).slice(0, 5) : '17:00');
     els.pfFee.value = String(play ? play.fee : DEFAULT_FEE);
+    var was = plan(play || last);
+    els.pfMax.value = was.max ? String(was.max) : '';
+    els.pfHours.value = was.hours ? String(was.hours) : '';
     els.pfDrop.hidden = !play || play.status === 'ended' || play.status === 'cancelled';
     els.pfDelete.hidden = !play || isReserve(play);
     text(els.pfError, '');
@@ -814,10 +893,21 @@
     var fee = els.pfFee.value.trim();
     if (!/^\d{4}-\d{2}-\d{2}$/.test(els.pfDate.value)) return text(els.pfError, 'Choose the date.');
     if (!/^[0-9]{1,6}$/.test(fee)) return text(els.pfError, 'The fee is a number of pesos (0 for free).');
+    var max = els.pfMax.value.trim();
+    if (max && (!/^[0-9]{1,3}$/.test(max) || Number(max) < 2 || Number(max) > 200)) {
+      return text(els.pfError, 'The player limit is a number from 2 to 200, or empty for no limit.');
+    }
+    var hours = els.pfHours.value.trim().replace(',', '.');
+    if (hours && (!/^[0-9]{1,2}(\.[05])?$/.test(hours) || Number(hours) > 16)) {
+      return text(els.pfError, 'The hours are a number like 3 or 2.5 (16 at most), or empty.');
+    }
     var name = playName(els.pfDate.value, els.pfTime.value);
     var row = { name: name, play_date: els.pfDate.value, start_time: els.pfTime.value || null, fee: Number(fee),
       updated_by: 'phone' };
     var play = editCtx && editCtx.play;
+    // Left empty on the laptop's "no closing time" (0): it stays so.
+    var kept = play && plan(play).hours === 0 && !hours ? 0 : null;
+    row.note = planNote(max ? Number(max) : 0, hours ? Number(hours) : kept);
     // An older open play with a title keeps it unless it is rescheduled.
     if (play && play.play_date === row.play_date && String(play.start_time || '').slice(0, 5) === (row.start_time || '')) {
       delete row.name;

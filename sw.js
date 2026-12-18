@@ -3,7 +3,7 @@
    style, icons) and always tries the network first, so a new version shows
    as soon as there is internet. It never touches the Supabase calls: those
    go to another address and pass straight through, never cached. */
-var CACHE = 'openplay-online-v2';
+var CACHE = 'openplay-online-v3';
 var SHELL = ['./', 'index.html', 'app.js', 'project.js', 'style.css', 'favicon.svg', 'manifest.webmanifest',
   'icon-192.png', 'icon-512.png', 'icon-maskable-512.png', 'apple-touch-icon.png'];
 
