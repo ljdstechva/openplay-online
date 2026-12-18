@@ -5,11 +5,12 @@
    off. The laptop syncs the same tables (openplay/online.py): it starts
    and ends the night, marks players here and takes payments too.
 
-   Set up: the QR code in Open Play (Settings > Online) opens this page as
-   ...#u=<project address>&k=<publishable key>; both are kept on this phone.
-   The organizer then signs in (email and password); the session (not the
-   password) is kept and renewed. Row-level security (online/supabase/)
-   lets only organizers see or change anything.
+   The project is built in (project.js), so a new phone only signs in with
+   the email and password; the session (not the password) is kept and
+   renewed. Row-level security (online/supabase/) lets only organizers see
+   or change anything. With no project built in, the QR code in Open Play
+   (Settings > Online) opens this page as ...#u=<project address>
+   &k=<publishable key>, or the two are typed here, and the phone keeps them.
 
    ES2017 at most (cheap phones); names only through textContent. */
 (function () {
@@ -19,6 +20,7 @@
   var SESSION_KEY = 'openplay.online.session';
   var POLL_MS = 20000;
   var REQUEST_MS = 15000;
+  var DEFAULT_FEE = 150;              // a new open play's fee per player (pesos)
 
   function $(id) {
     return document.getElementById(id);
@@ -212,6 +214,19 @@
     var m = /^(https:\/\/[a-z0-9.-]+(?::\d+)?)$/i.exec(t) ||
       /^(http:\/\/(?:127\.0\.0\.1|localhost)(?::\d+)?)$/i.exec(t);   // tests on this machine only
     return m ? m[1] : null;
+  }
+
+  function projectKey(value) {
+    var t = String(value || '').trim();
+    return /^[A-Za-z0-9._\-]{20,1024}$/.test(t) && !/^sb_secret_/.test(t) ? t : null;
+  }
+
+  /* The project built into this page (project.js), or null. */
+  function builtInProject() {
+    var p = window.OpenPlayProject || {};
+    var url = projectUrl(p.url);
+    var key = projectKey(p.key);
+    return url && key ? { url: url, key: key } : null;
   }
 
   function timedFetch(url, options) {
@@ -767,7 +782,7 @@
     var last = plays.filter(function (p) { return !isReserve(p); }).slice(-1)[0] || null;
     els.pfDate.value = play ? play.play_date : today(0);
     els.pfTime.value = play && play.start_time ? String(play.start_time).slice(0, 5) : (last && last.start_time ? String(last.start_time).slice(0, 5) : '17:00');
-    els.pfFee.value = String(play ? play.fee : (last ? last.fee : 150));
+    els.pfFee.value = String(play ? play.fee : DEFAULT_FEE);
     els.pfDrop.hidden = !play || play.status === 'ended' || play.status === 'cancelled';
     els.pfDelete.hidden = !play || isReserve(play);
     text(els.pfError, '');
@@ -944,9 +959,9 @@
   els.setupForm.addEventListener('submit', function (ev) {
     ev.preventDefault();
     var url = projectUrl(els.setupUrl.value);
-    var key = els.setupKey.value.trim();
+    var key = projectKey(els.setupKey.value);
     if (!url) return text(els.setupError, 'The project address looks like https://abcdefgh.supabase.co');
-    if (!/^[A-Za-z0-9._\-]{20,1024}$/.test(key)) return text(els.setupError, 'Paste the publishable key.');
+    if (!key) return text(els.setupError, 'Paste the publishable key (never the secret one).');
     cfg = { url: url, key: key };
     save(CONFIG_KEY, cfg);
     show('login');
@@ -1033,7 +1048,9 @@
   }
 
   function boot() {
-    // The QR code from the laptop: #u=<project address>&k=<publishable key>.
+    var builtIn = builtInProject();
+    // The QR code from the laptop: #u=<project address>&k=<publishable key>
+    // (not needed, and not used, with a project built in).
     var hash = window.location.hash;
     if (/^#u=/.test(hash)) {
       var params = {};
@@ -1042,12 +1059,23 @@
         params[kv[0]] = decodeURIComponent(kv[1] || '');
       });
       var url = projectUrl(params.u);
-      if (url && params.k) {
+      if (url && params.k && !builtIn) {
         cfg = { url: url, key: params.k };
         save(CONFIG_KEY, cfg);
       }
       window.history.replaceState(null, '', window.location.pathname);
     }
+    if (builtIn) {
+      // A phone set up before keeps its sign-in, unless it was for another
+      // project.
+      if (session && (!cfg || cfg.url !== builtIn.url)) {
+        session = null;
+        save(SESSION_KEY, null);
+      }
+      cfg = builtIn;
+      save(CONFIG_KEY, cfg);
+    }
+    els.setupAgain.hidden = !!builtIn;
     if (!cfg) return show('setup');
     if (!session) return show('login');
     route();
